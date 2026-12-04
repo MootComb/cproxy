@@ -15,20 +15,26 @@
 #include <arpa/inet.h>
 #include <linux/netfilter_ipv4.h>
 
+// Request buffer size (headers + body)
 #define BUF_REQ      131072
+// Response buffer size (headers + body + room for injections)
 #define BUF_RESP     4194304
+// Maximum number of rewrite rules
 #define MAX_RULES    256
+// Maximum number of cached snippets
 #define MAX_SNIPPETS 64
 
+// A single rewrite rule parsed from the rules file
 typedef struct {
-    char type[16];
-    char match[512];
-    char action[16];
-    char path[512];
-    char value[512];
-    int  kill_ws;
+    char type[16];    // "short", "json", "jsonp", or "html"
+    char match[512];  // URL prefix (short) or substring (json/jsonp/html)
+    char action[16];  // reserved action field
+    char path[512];   // file path (html) or key path (json/jsonp)
+    char value[512];  // replacement value (short/json/jsonp)
+    int  kill_ws;     // if non-zero, inject WebSocket shim into HTML
 } rule_t;
 
+// A cached file snippet loaded from disk (JS payload, etc.)
 typedef struct {
     char path[512];
     char *data;
@@ -41,9 +47,12 @@ static int    g_rule_count = 0;
 static snippet_t g_snips[MAX_SNIPPETS];
 static int       g_snip_count = 0;
 
+// Our external IP used for <MY_IP> substitution and WebSocket shim
 static char   g_my_ip[64];
+// Listening port
 static int    g_port = 8080;
 
+// Copy src into dst with truncation, always null-terminates
 static void copy_trunc(char *dst, size_t dstsz, const char *src) {
     size_t l = strlen(src);
     if (l >= dstsz) l = dstsz - 1;
@@ -51,6 +60,7 @@ static void copy_trunc(char *dst, size_t dstsz, const char *src) {
     dst[l] = 0;
 }
 
+// Simple logger, writes to stderr with a prefix
 __attribute__((format(printf, 1, 2)))
 static void logmsg(const char *fmt, ...) {
     va_list ap;
@@ -61,6 +71,8 @@ static void logmsg(const char *fmt, ...) {
     va_end(ap);
 }
 
+// Read from fd until we see the end of HTTP headers (\r\n\r\n)
+// Returns number of bytes read, 0 on EOF, -1 on error
 static ssize_t read_until_headers(int fd, char *buf, size_t cap) {
     if (cap == 0) return -1;
     buf[0] = 0;
@@ -78,6 +90,7 @@ static ssize_t read_until_headers(int fd, char *buf, size_t cap) {
     return -1;
 }
 
+// Read exactly need bytes into buf, returns 0 on success, -1 on failure
 static int read_exact(int fd, char *buf, size_t need) {
     size_t got = 0;
     while (got < need) {
@@ -88,6 +101,7 @@ static int read_exact(int fd, char *buf, size_t need) {
     return 0;
 }
 
+// Write the whole buffer, looping on partial writes
 static int write_full(int fd, const char *buf, size_t len) {
     size_t sent = 0;
     while (sent < len) {
@@ -98,12 +112,15 @@ static int write_full(int fd, const char *buf, size_t len) {
     return 0;
 }
 
+// Find a header value by name inside a raw HTTP header block
+// Returns pointer to value start, sets out_len if provided
 static char *hdr_find(char *headers, const char *name, size_t *out_len) {
     size_t nl = strlen(name);
     char *p = headers;
     while ((p = strchr(p, '\r'))) {
         if (p[1] != '\n') { p++; continue; }
         char *ln = p + 2;
+        // Empty line means end of headers
         if (ln[0] == '\r' && ln[1] == '\n') return NULL;
         if (strncasecmp(ln, name, nl) == 0 && ln[nl] == ':') {
             char *v = ln + nl + 1;
@@ -119,6 +136,7 @@ static char *hdr_find(char *headers, const char *name, size_t *out_len) {
     return NULL;
 }
 
+// Remove a header by name from a raw HTTP header block
 static void hdr_remove(char *buf, size_t *len, const char *name) {
     char *p = buf;
     while ((p = strchr(p, '\r'))) {
@@ -141,6 +159,7 @@ static void hdr_remove(char *buf, size_t *len, const char *name) {
     }
 }
 
+// Set (replace or insert) a header value in a raw HTTP header block
 static void hdr_set(char *buf, size_t cap, size_t *len, const char *name, const char *val) {
     hdr_remove(buf, len, name);
     char *he = strstr(buf, "\r\n\r\n");
@@ -157,12 +176,14 @@ static void hdr_set(char *buf, size_t cap, size_t *len, const char *name, const 
     buf[*len] = 0;
 }
 
+// Force "Connection: close" and drop keep-alive hints
 static void hdr_force_close(char *buf, size_t cap, size_t *len) {
     hdr_remove(buf, len, "Connection");
     hdr_remove(buf, len, "Keep-Alive");
     hdr_set(buf, cap, len, "Connection", "close");
 }
 
+// Replace every <MY_IP> token in src with g_my_ip into dst
 static void substitute(char *dst, size_t dstsz, const char *src) {
     const char *tag = "<MY_IP>";
     size_t tl = strlen(tag);
@@ -182,11 +203,13 @@ static void substitute(char *dst, size_t dstsz, const char *src) {
     dst[out] = 0;
 }
 
+// Skip whitespace characters used in JSON
 static char *skip_ws(char *p) {
     while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
     return p;
 }
 
+// Find the end of a JSON value (string, object, array, or scalar)
 static char *json_value_end(char *v) {
     if (*v == '"') {
         v++;
@@ -221,6 +244,8 @@ static char *json_value_end(char *v) {
     return v;
 }
 
+// Patch a top-level JSON key with a new raw value (already escaped/encoded)
+// Searches for the first occurrence of "key": and replaces its value
 static int json_patch_key(char *body, size_t cap, size_t *blen,
                           const char *key, const char *newval) {
     char pat[600];
@@ -259,6 +284,8 @@ static int json_patch_key(char *body, size_t cap, size_t *blen,
     return 0;
 }
 
+// Patch all matching keys inside a JSON object using wildcard syntax "obj.*"
+// or a specific key "obj.subkey"
 static int json_patch_wildcard(char *body, size_t cap, size_t *blen,
                                const char *path, const char *rawval, int as_string) {
     char objkey[256];
@@ -359,6 +386,7 @@ static int json_patch_wildcard(char *body, size_t cap, size_t *blen,
     return patched;
 }
 
+// Escape a plain string into JSON string content (without surrounding quotes)
 static int json_escape_into(const char *in, char *out, size_t outsz) {
     size_t o = 0;
     while (*in) {
@@ -386,6 +414,7 @@ static int json_escape_into(const char *in, char *out, size_t outsz) {
     return (int)o;
 }
 
+// Load a snippet from disk, cache it, return pointer to the data
 static char *load_snippet(const char *path, size_t *out_len) {
     for (int i = 0; i < g_snip_count; i++) {
         if (strcmp(g_snips[i].path, path) == 0) {
@@ -422,6 +451,7 @@ static char *load_snippet(const char *path, size_t *out_len) {
     return buf;
 }
 
+// Parse the rules config file line by line
 static int load_rules(const char *path) {
     FILE *f = fopen(path, "r");
     if (!f) return -1;
@@ -436,6 +466,7 @@ static int load_rules(const char *path) {
         e = strchr(p, '\r');
         if (e) *e = 0;
 
+        // Tokenize up to 4 fields; 4th may contain spaces (path/args)
         char tok[4][600];
         int ntok = 0;
         char *save = p;
@@ -466,6 +497,7 @@ static int load_rules(const char *path) {
         copy_trunc(r->match,  sizeof(r->match),  tok[1]);
         copy_trunc(r->action, sizeof(r->action), tok[2]);
 
+        // html rules: 4th token is snippet path, optional kill_ws=N
         if (strcmp(r->type, "html") == 0) {
             if (ntok >= 4) {
                 char rawpath[600];
@@ -486,12 +518,14 @@ static int load_rules(const char *path) {
             continue;
         }
 
+        // short rules: 4th token is literal response value
         if (strcmp(r->type, "short") == 0) {
             if (ntok >= 4) copy_trunc(r->value, sizeof(r->value), tok[3]);
             logmsg("rule short: match='%s' value='%s'", r->match, r->value);
             continue;
         }
 
+        // json/jsonp rules: 4th token is "path=value"
         if (ntok >= 4) {
             char *eq = strchr(tok[3], '=');
             if (eq) {
@@ -511,11 +545,13 @@ static int load_rules(const char *path) {
     return 0;
 }
 
+// Get the original destination address via SO_ORIGINAL_DST (transparent proxy)
 static int get_orig_dst(int fd, struct sockaddr_in *out) {
     socklen_t l = sizeof(*out);
     return getsockopt(fd, SOL_IP, SO_ORIGINAL_DST, out, &l);
 }
 
+// Find a short/json/jsonp rule matching the given URL
 static rule_t *find_rule_url(const char *url) {
     for (int i = 0; i < g_rule_count; i++) {
         const char *m = g_rules[i].match;
@@ -530,6 +566,7 @@ static rule_t *find_rule_url(const char *url) {
     return NULL;
 }
 
+// Find an html rule whose match string occurs in the body
 static rule_t *find_rule_html(const char *body) {
     for (int i = 0; i < g_rule_count; i++) {
         if (strcmp(g_rules[i].type, "html") != 0) continue;
@@ -543,11 +580,13 @@ static rule_t *find_rule_html(const char *body) {
     return NULL;
 }
 
+// Inject the WebSocket shim and/or snippet into HTML body
 static int html_inject(char *body, size_t cap, size_t *blen, const rule_t *r) {
     logmsg("html_inject: path='%s' kill_ws=%d blen=%zu cap=%zu",
            r->path, r->kill_ws, *blen, cap);
     int modified = 0;
 
+    // Optionally inject a WebSocket shim that redirects to our local port 8765
     if (r->kill_ws) {
         char shim[1024];
         int sl = snprintf(shim, sizeof(shim),
@@ -581,6 +620,7 @@ static int html_inject(char *body, size_t cap, size_t *blen, const rule_t *r) {
         }
     }
 
+    // Inject snippet before </body>
     size_t snip_len = 0;
     char *snip = NULL;
     if (r->path[0]) {
@@ -610,6 +650,7 @@ static int html_inject(char *body, size_t cap, size_t *blen, const rule_t *r) {
     return modified;
 }
 
+// Handle one client connection: parse request, forward, patch response
 static void handle_request(int cfd) {
     struct sockaddr_in orig;
     if (get_orig_dst(cfd, &orig) < 0) {
@@ -626,6 +667,7 @@ static void handle_request(int cfd) {
 
     size_t reqlen = (size_t)hr;
 
+    // Read request body if any
     long content_len = 0;
     char *clp = hdr_find(req, "Content-Length", NULL);
     if (clp) content_len = atol(clp);
@@ -637,12 +679,14 @@ static void handle_request(int cfd) {
         req[reqlen] = 0;
     }
 
+    // Parse request line
     char method[16] = {0}, url[2048] = {0}, ver[16] = {0};
     sscanf(req, "%15s %2047s %15s", method, url, ver);
     if (!url[0]) { free(req); return; }
 
     logmsg("REQ %s %s", method, url);
 
+    // Short-circuit rules: respond immediately without upstream connection
     for (int i = 0; i < g_rule_count; i++) {
         if (strcmp(g_rules[i].type, "short") != 0) continue;
         if (strncmp(url, g_rules[i].match, strlen(g_rules[i].match)) != 0) continue;
@@ -669,9 +713,11 @@ static void handle_request(int cfd) {
         return;
     }
 
+    // Strip Accept-Encoding so the body stays plain text for patching
     hdr_remove(req, &reqlen, "Accept-Encoding");
     hdr_force_close(req, BUF_REQ, &reqlen);
 
+    // Normalize absolute URLs to origin-form ("GET /path HTTP/1.1")
     const char *hs = url;
     if (strncmp(url, "http://", 7) == 0) hs = url + 7;
 
@@ -707,6 +753,7 @@ static void handle_request(int cfd) {
         }
     }
 
+    // Connect to the original destination
     int ufd = socket(AF_INET, SOCK_STREAM, 0);
     if (ufd < 0) { free(req); return; }
 
@@ -732,6 +779,7 @@ static void handle_request(int cfd) {
     }
     free(req);
 
+    // Read response headers
     char *resp = malloc(BUF_RESP);
     if (!resp) { close(ufd); return; }
 
@@ -751,6 +799,7 @@ static void handle_request(int cfd) {
     char *rte = hdr_find(resp, "Transfer-Encoding", NULL);
     int chunked = (rte && strncasecmp(rte, "chunked", 7) == 0);
 
+    // Read response body according to framing
     if (chunked) {
         while (rtotal < BUF_RESP - 1) {
             ssize_t r = recv(ufd, resp + rtotal, BUF_RESP - 1 - rtotal, 0);
@@ -779,6 +828,7 @@ static void handle_request(int cfd) {
     resp[rtotal] = 0;
     close(ufd);
 
+    // Split headers and body
     char *hdr_end = strstr(resp, "\r\n\r\n");
     if (!hdr_end) {
         if (rtotal) {
@@ -805,6 +855,7 @@ static void handle_request(int cfd) {
 
     int patched = 0;
 
+    // Only patch unencoded bodies
     if (!encoded) {
         rule_t *url_rule = find_rule_url(url);
         if (url_rule && (strcmp(url_rule->type, "json") == 0 ||
@@ -821,6 +872,7 @@ static void handle_request(int cfd) {
                 char *json_start = body;
                 char *json_end = body + bodylen;
 
+                // For JSONP, patch only the JSON inside the callback
                 if (strcmp(r->type, "jsonp") == 0) {
                     char *lp = memchr(body, '(', bodylen);
                     char *rp = NULL;
@@ -838,6 +890,7 @@ static void handle_request(int cfd) {
                 size_t jlen = (size_t)(json_end - json_start);
                 if (jlen == 0) continue;
 
+                // Work on a temp copy so we can resize safely
                 char *tmpj = malloc(jlen + 8192);
                 if (!tmpj) continue;
                 memcpy(tmpj, json_start, jlen);
@@ -862,6 +915,7 @@ static void handle_request(int cfd) {
                     did = json_patch_key(tmpj, jlen + 8191, &tmplen, key, val_quoted);
                 }
 
+                // Copy the patched JSON back into the response buffer
                 if (did) {
                     size_t new_jlen = tmplen;
                     size_t old_jlen = jlen;
@@ -894,6 +948,7 @@ static void handle_request(int cfd) {
             }
         }
 
+        // HTML injection
         if (is_html) {
             rule_t *hr2 = find_rule_html(body);
             if (hr2) {
@@ -906,6 +961,7 @@ static void handle_request(int cfd) {
         }
     }
 
+    // Fix headers after patching
     if (patched) {
         char num[32];
         snprintf(num, sizeof(num), "%zu", bodylen);
@@ -927,6 +983,7 @@ static void handle_request(int cfd) {
     free(resp);
 }
 
+// Worker thread entry point for one connection
 static void *thread_worker(void *arg) {
     int cfd = (int)(intptr_t)arg;
     handle_request(cfd);
@@ -935,6 +992,7 @@ static void *thread_worker(void *arg) {
     return NULL;
 }
 
+// Graceful-ish shutdown on SIGTERM/SIGINT
 static void on_signal(int sig) {
     (void)sig;
     static const char msg[] = "[cproxy] shutting down\n";
@@ -960,9 +1018,11 @@ int main(int argc, char **argv) {
         return 1;
     }
 
+    // Preload the default snippet so we can validate html rules early
     size_t deflen = 0;
     char *defsnip = load_snippet(argv[4], &deflen);
 
+    // For html rules without an explicit path, use the default snippet
     int html_without_path = 0;
     for (int i = 0; i < g_rule_count; i++) {
         if (strcmp(g_rules[i].type, "html") == 0 && g_rules[i].path[0] == 0 && defsnip) {
@@ -979,6 +1039,7 @@ int main(int argc, char **argv) {
     sigaction(SIGTERM, &sa, NULL);
     sigaction(SIGINT, &sa, NULL);
 
+    // Setup listening socket
     int srv = socket(AF_INET, SOCK_STREAM, 0);
     if (srv < 0) { perror("socket"); return 1; }
     int one = 1;
@@ -996,6 +1057,7 @@ int main(int argc, char **argv) {
     logmsg("started port=%d my_ip=%s rules=%d default_snippet=%s (%zu bytes, %d html default)",
            g_port, g_my_ip, g_rule_count, argv[4], deflen, html_without_path);
 
+    // Accept loop; one detached thread per connection
     while (1) {
         struct sockaddr_in c;
         socklen_t cl = sizeof(c);
