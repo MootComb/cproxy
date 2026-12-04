@@ -15,30 +15,30 @@
 #include <arpa/inet.h>
 #include <linux/netfilter_ipv4.h>
 
-// Request buffer size (headers + body)
+// Maximum size of a request buffer (headers + body)
 #define BUF_REQ      131072
-// Response buffer size (headers + body + room for injections)
+// Maximum size of a response buffer (headers + body + room for injections)
 #define BUF_RESP     4194304
-// Maximum number of rewrite rules
+// Maximum number of rewrite rules loaded from the rules file
 #define MAX_RULES    256
-// Maximum number of cached snippets
+// Maximum number of cached snippet files
 #define MAX_SNIPPETS 64
 
-// A single rewrite rule parsed from the rules file
+// One rewrite rule parsed from the rules file
 typedef struct {
     char type[16];    // "short", "json", "jsonp", or "html"
     char match[512];  // URL prefix (short) or substring (json/jsonp/html)
     char action[16];  // reserved action field
-    char path[512];   // file path (html) or key path (json/jsonp)
+    char path[512];   // snippet path (html) or JSON key path (json/jsonp)
     char value[512];  // replacement value (short/json/jsonp)
-    int  kill_ws;     // if non-zero, inject WebSocket shim into HTML
+    int  kill_ws;     // if non-zero, inject a WebSocket shim into HTML
 } rule_t;
 
-// A cached file snippet loaded from disk (JS payload, etc.)
+// A cached file snippet loaded from disk (JavaScript payload, etc.)
 typedef struct {
-    char path[512];
-    char *data;
-    size_t len;
+    char path[512];   // original file path used as cache key
+    char *data;       // file contents (NUL-terminated for convenience)
+    size_t len;       // number of bytes in data
 } snippet_t;
 
 static rule_t g_rules[MAX_RULES];
@@ -47,12 +47,12 @@ static int    g_rule_count = 0;
 static snippet_t g_snips[MAX_SNIPPETS];
 static int       g_snip_count = 0;
 
-// Our external IP used for <MY_IP> substitution and WebSocket shim
+// Our externally visible IP, used for <MY_IP> substitution and the WebSocket shim
 static char   g_my_ip[64];
-// Listening port
+// TCP port we listen on
 static int    g_port = 8080;
 
-// Copy src into dst with truncation, always null-terminates
+// Copy src into dst with truncation, always null-terminates dst
 static void copy_trunc(char *dst, size_t dstsz, const char *src) {
     size_t l = strlen(src);
     if (l >= dstsz) l = dstsz - 1;
@@ -60,7 +60,15 @@ static void copy_trunc(char *dst, size_t dstsz, const char *src) {
     dst[l] = 0;
 }
 
-// Simple logger, writes to stderr with a prefix
+// Cast helper to silence -Wstrict-aliasing on POSIX sockaddr casts
+// The POSIX API requires passing struct sockaddr * but the concrete
+// structure is struct sockaddr_in; going through void * avoids the
+// strict-aliasing warning emitted by -Wstrict-aliasing=2 / -fanalyzer
+static inline struct sockaddr *sa_cast(struct sockaddr_in *p) {
+    return (struct sockaddr *)(void *)p;
+}
+
+// Simple logger, writes to stderr with a [cproxy] prefix
 __attribute__((format(printf, 1, 2)))
 static void logmsg(const char *fmt, ...) {
     va_list ap;
@@ -71,7 +79,7 @@ static void logmsg(const char *fmt, ...) {
     va_end(ap);
 }
 
-// Read from fd until we see the end of HTTP headers (\r\n\r\n)
+// Read from fd until the end of HTTP headers (\r\n\r\n) is seen
 // Returns number of bytes read, 0 on EOF, -1 on error
 static ssize_t read_until_headers(int fd, char *buf, size_t cap) {
     if (cap == 0) return -1;
@@ -113,14 +121,14 @@ static int write_full(int fd, const char *buf, size_t len) {
 }
 
 // Find a header value by name inside a raw HTTP header block
-// Returns pointer to value start, sets out_len if provided
+// Returns pointer to the value start, sets out_len if provided
 static char *hdr_find(char *headers, const char *name, size_t *out_len) {
     size_t nl = strlen(name);
     char *p = headers;
     while ((p = strchr(p, '\r'))) {
         if (p[1] != '\n') { p++; continue; }
         char *ln = p + 2;
-        // Empty line means end of headers
+        // Empty line marks end of headers
         if (ln[0] == '\r' && ln[1] == '\n') return NULL;
         if (strncasecmp(ln, name, nl) == 0 && ln[nl] == ':') {
             char *v = ln + nl + 1;
@@ -459,6 +467,7 @@ static int load_rules(const char *path) {
     while (fgets(line, sizeof(line), f)) {
         char *p = line;
         while (*p == ' ' || *p == '\t') p++;
+        // Skip blank lines and comments
         if (*p == '#' || *p == '\n' || *p == 0) continue;
 
         char *e = strchr(p, '\n');
@@ -466,7 +475,7 @@ static int load_rules(const char *path) {
         e = strchr(p, '\r');
         if (e) *e = 0;
 
-        // Tokenize up to 4 fields; 4th may contain spaces (path/args)
+        // Tokenize up to 4 fields; the 4th may contain spaces (path/args)
         char tok[4][600];
         int ntok = 0;
         char *save = p;
@@ -497,7 +506,7 @@ static int load_rules(const char *path) {
         copy_trunc(r->match,  sizeof(r->match),  tok[1]);
         copy_trunc(r->action, sizeof(r->action), tok[2]);
 
-        // html rules: 4th token is snippet path, optional kill_ws=N
+        // html rules: 4th token is the snippet path, optionally with kill_ws=N
         if (strcmp(r->type, "html") == 0) {
             if (ntok >= 4) {
                 char rawpath[600];
@@ -518,7 +527,7 @@ static int load_rules(const char *path) {
             continue;
         }
 
-        // short rules: 4th token is literal response value
+        // short rules: 4th token is the literal response value
         if (strcmp(r->type, "short") == 0) {
             if (ntok >= 4) copy_trunc(r->value, sizeof(r->value), tok[3]);
             logmsg("rule short: match='%s' value='%s'", r->match, r->value);
@@ -557,9 +566,11 @@ static rule_t *find_rule_url(const char *url) {
         const char *m = g_rules[i].match;
         if (!m[0]) continue;
         if (strcmp(g_rules[i].type, "short") == 0) {
+            // short rules match the URL prefix
             if (strncmp(url, m, strlen(m)) == 0) return &g_rules[i];
         } else if (strcmp(g_rules[i].type, "json") == 0 ||
                    strcmp(g_rules[i].type, "jsonp") == 0) {
+            // json/jsonp rules match by substring
             if (strstr(url, m)) return &g_rules[i];
         }
     }
@@ -580,7 +591,7 @@ static rule_t *find_rule_html(const char *body) {
     return NULL;
 }
 
-// Inject the WebSocket shim and/or snippet into HTML body
+// Inject the WebSocket shim and/or snippet into an HTML body
 static int html_inject(char *body, size_t cap, size_t *blen, const rule_t *r) {
     logmsg("html_inject: path='%s' kill_ws=%d blen=%zu cap=%zu",
            r->path, r->kill_ws, *blen, cap);
@@ -600,6 +611,7 @@ static int html_inject(char *body, size_t cap, size_t *blen, const rule_t *r) {
             "window.WebSocket=W;})();</script>", g_my_ip, g_my_ip);
         if (sl > 0) {
             size_t slu = (size_t)sl;
+            // Insert immediately after <head> if present
             char *head = strstr(body, "<head>");
             if (!head) head = strstr(body, "<HEAD>");
             if (head) {
@@ -620,7 +632,7 @@ static int html_inject(char *body, size_t cap, size_t *blen, const rule_t *r) {
         }
     }
 
-    // Inject snippet before </body>
+    // Inject the snippet before </body>
     size_t snip_len = 0;
     char *snip = NULL;
     if (r->path[0]) {
@@ -761,7 +773,7 @@ static void handle_request(int cfd) {
     setsockopt(ufd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
     setsockopt(ufd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 
-    if (connect(ufd, (struct sockaddr *)&orig, sizeof(orig)) < 0) {
+    if (connect(ufd, sa_cast(&orig), sizeof(orig)) < 0) {
         logmsg("connect to %s:%d failed: %s",
                inet_ntoa(orig.sin_addr), ntohs(orig.sin_port), strerror(errno));
         const char *e = "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
@@ -799,7 +811,7 @@ static void handle_request(int cfd) {
     char *rte = hdr_find(resp, "Transfer-Encoding", NULL);
     int chunked = (rte && strncasecmp(rte, "chunked", 7) == 0);
 
-    // Read response body according to framing
+    // Read response body according to its framing
     if (chunked) {
         while (rtotal < BUF_RESP - 1) {
             ssize_t r = recv(ufd, resp + rtotal, BUF_RESP - 1 - rtotal, 0);
@@ -819,6 +831,7 @@ static void handle_request(int cfd) {
             }
         }
     } else {
+        // Unknown length: read until EOF
         while (rtotal < BUF_RESP - 1) {
             ssize_t r = recv(ufd, resp + rtotal, BUF_RESP - 1 - rtotal, 0);
             if (r <= 0) break;
@@ -890,7 +903,7 @@ static void handle_request(int cfd) {
                 size_t jlen = (size_t)(json_end - json_start);
                 if (jlen == 0) continue;
 
-                // Work on a temp copy so we can resize safely
+                // Work on a temp copy so resizing is safe
                 char *tmpj = malloc(jlen + 8192);
                 if (!tmpj) continue;
                 memcpy(tmpj, json_start, jlen);
@@ -1031,6 +1044,7 @@ int main(int argc, char **argv) {
         }
     }
 
+    // Ignore SIGPIPE so writes to closed sockets just fail with EPIPE
     signal(SIGPIPE, SIG_IGN);
     struct sigaction sa;
     memset(&sa, 0, sizeof(sa));
@@ -1039,7 +1053,7 @@ int main(int argc, char **argv) {
     sigaction(SIGTERM, &sa, NULL);
     sigaction(SIGINT, &sa, NULL);
 
-    // Setup listening socket
+    // Set up the listening socket
     int srv = socket(AF_INET, SOCK_STREAM, 0);
     if (srv < 0) { perror("socket"); return 1; }
     int one = 1;
@@ -1051,7 +1065,7 @@ int main(int argc, char **argv) {
     a.sin_addr.s_addr = INADDR_ANY;
     a.sin_port = htons((uint16_t)g_port);
 
-    if (bind(srv, (struct sockaddr *)&a, sizeof(a)) < 0) { perror("bind"); return 1; }
+    if (bind(srv, sa_cast(&a), sizeof(a)) < 0) { perror("bind"); return 1; }
     if (listen(srv, 128) < 0) { perror("listen"); return 1; }
 
     logmsg("started port=%d my_ip=%s rules=%d default_snippet=%s (%zu bytes, %d html default)",
@@ -1061,7 +1075,7 @@ int main(int argc, char **argv) {
     while (1) {
         struct sockaddr_in c;
         socklen_t cl = sizeof(c);
-        int cfd = accept(srv, (struct sockaddr *)&c, &cl);
+        int cfd = accept(srv, sa_cast(&c), &cl);
         if (cfd < 0) {
             if (errno == EINTR) continue;
             continue;
